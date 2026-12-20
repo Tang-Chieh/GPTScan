@@ -149,3 +149,8 @@ experiments
 
 # IDEA
 .idea
+
+# Local baseline artifacts
+/baseline-output/
+/.venv-baseline/
+.ruff_cache/
