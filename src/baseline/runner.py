@@ -82,9 +82,10 @@ def failure_summaries(status):
                 yield f"Evaluation failed ({variant}): {item['error']}"
 
 
-def configuration(source, selected, model, judge_model, rules):
+def configuration(source, selected, model, judge_model, rules, static_backend):
     package = Path(__file__).parent
     src = package.parent
+    analyzer = {"falcon": "falcon-analyzer", "slither": "slither-analyzer"}[static_backend]
     return dict(
         workflow=WORKFLOW,
         selection=selected,
@@ -112,12 +113,13 @@ def configuration(source, selected, model, judge_model, rules):
             )
             for p in sorted(src.glob(pattern))
         },
-        falcon_revision=detection.FALCON_REVISION,
+        static_backend=static_backend,
+        falcon_revision=detection.FALCON_REVISION if static_backend == "falcon" else None,
         detection_dependencies={
             dist.metadata["Name"]: dist.version
             for dist in importlib.metadata.distributions()
             if dist.metadata["Name"]
-            in ("falcon-analyzer", "crytic-compile", "antlr4-python3-runtime")
+            in (analyzer, "crytic-compile", "antlr4-python3-runtime")
         },
         detection_repo_concurrency=detection.REPOS,
         detection_function_concurrency=detection.FUNCTIONS,
@@ -381,6 +383,7 @@ def execute(
     credential,
     save_prompts,
     progress,
+    static_backend,
 ):
     started = time.perf_counter()
     status_file, provenance_file = out / "run_status.json", out / "provenance.json"
@@ -390,6 +393,11 @@ def execute(
             provenance["config"]["workflow"] == WORKFLOW,
             "older output layout; recover using the original runner",
         )
+    if static_backend is None:
+        static_backend = (
+            provenance["config"].get("static_backend", "falcon")
+            if recovery else detection.DEFAULT_STATIC_BACKEND
+        )
     selection = list(provenance["config"]["selection"]) if recovery else requested
     selected = dataset.select(checkout, selection)
     require(
@@ -398,7 +406,7 @@ def execute(
     )
     impacts, hashes = reporting.templates()
     schema = scar.prediction_model(source)
-    config = configuration(source, selected, model, judge_model, hashes)
+    config = configuration(source, selected, model, judge_model, hashes, static_backend)
     status = {"repos": {}, "evaluation": {}, "wall_clock_seconds": 0}
     if recovery:
         require(config == provenance["config"], "configuration changed; use a new run")
@@ -487,7 +495,8 @@ def execute(
         with ThreadPoolExecutor(max_workers=detection.REPOS) as pool:
             tasks = {
                 pool.submit(
-                    detection.run, job, out, session, reporter, impacts, save_prompts
+                    detection.run, job, out, session, reporter, impacts, save_prompts,
+                    backend=static_backend,
                 ): key
                 for key, job in pending.items()
             }
@@ -589,11 +598,14 @@ def run(
     oauth_credential_file=None,
     save_prompts=False,
     progress=None,
+    static_backend=None,
 ):
     require(
         mode in ("run", "recovery") and model.strip() and judge_model.strip(),
         "invalid options",
     )
+    require(static_backend is None or static_backend in detection.STATIC_BACKENDS,
+            "invalid static backend")
     checkout, out = (Path(p).resolve() for p in (scar_dir, output_dir))
     credential = (
         Path(oauth_credential_file).resolve() if oauth_credential_file else None
@@ -623,6 +635,7 @@ def run(
                 credential,
                 save_prompts,
                 progress,
+                static_backend,
             )
 
 
@@ -634,6 +647,11 @@ def main():
     parser.add_argument("--mode", choices=["run", "recovery"], default="run")
     parser.add_argument("--model", default=scar.MODEL)
     parser.add_argument("--judge-model", default=scar.MODEL)
+    parser.add_argument(
+        "--static-backend",
+        choices=detection.STATIC_BACKENDS,
+        help=f"New runs default to {detection.DEFAULT_STATIC_BACKEND}; recovery uses the recorded backend",
+    )
     parser.add_argument("--oauth-credential-file", type=Path)
     parser.add_argument(
         "--save-prompts",

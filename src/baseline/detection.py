@@ -2,6 +2,7 @@
 
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -27,6 +28,8 @@ FUNCTIONS = 3
 # Each upstream stage consumes its response before issuing the next request.
 REQUESTS_PER_FUNCTION = 1
 FALCON_REVISION = "93c1be7914f24e5567ff17da45be6f87b506c069"
+STATIC_BACKENDS = ("falcon", "slither")
+DEFAULT_STATIC_BACKEND = "slither"
 ESM = """**Audit ONLY for Economic State Manipulation Vulnerabilities in financially
 sensitive smart-contract logic.**
 
@@ -42,10 +45,9 @@ sensitive smart-contract logic.**
 INSTRUCTIONS = SYSTEM_MESSAGE + "\n\n" + ESM
 
 
-def load_falcon(path):
+def load_compilation(path):
     from crytic_compile import CryticCompile
     from crytic_compile.platform.archive import Archive
-    from falcon import Falcon
 
     compilation = CryticCompile(Archive(str(path)))
     ast_paths = {
@@ -55,12 +57,63 @@ def load_falcon(path):
         ast_paths and ast_paths <= compilation.src_content.keys(),
         "archive AST source coverage is incomplete",
     )
-    return Falcon(compilation, disallow_partial=True)
+    return compilation
 
 
-def scan(job, request, on_error, on_event):
+def load_falcon(path):
+    from falcon import Falcon
+
+    return Falcon(load_compilation(path), disallow_partial=True)
+
+
+def load_slither(path, *, protected=frozenset(), on_compatibility=None):
+    from slither import Slither
+    from slither.solc_parsing.exceptions import ParsingError
+
+    from . import slither_compat
+
+    def strict(compilation):
+        try:
+            return Slither(compilation, disallow_partial=True), None
+        except ParsingError as exc:
+            return None, str(exc)
+
+    analysis, initial_error = strict(load_compilation(path))
+    if analysis is not None:
+        return analysis
+    compilation = load_compilation(path)
+    renamed = slither_compat.disambiguate(compilation)
+    if not renamed:
+        raise ParsingError(initial_error)
+    analysis, error = strict(compilation)
+    excluded = []
+    if analysis is None:
+        del compilation
+        compilation = load_compilation(path)
+        removals = slither_compat.standalone_tests(compilation, protected)
+        if not any(
+            f"{filename.relative}#" in error or f"{filename.absolute}#" in error
+            for filenames in removals.values() for filename in filenames
+        ):
+            raise ParsingError(error)
+        excluded = slither_compat.exclude_standalone_tests(compilation, removals)
+        renamed = slither_compat.disambiguate(compilation)
+        analysis = Slither(compilation, disallow_partial=True)
+    if on_compatibility is not None:
+        on_compatibility(renamed, excluded)
+    return analysis
+
+
+def scan(job, request, on_error, on_event, *, backend=DEFAULT_STATIC_BACKEND):
+    require(backend in STATIC_BACKENDS, "invalid static backend")
+    run_static_check = None
     try:
         from .. import analyze_pipeline, tasks, utils
+
+        if backend == "slither":
+            from .. import slither_adapter, static_check
+
+            run_static_check = partial(static_check.run_static_check, adapter=slither_adapter)
     except ImportError as exc:
         raise Invalid(f"Detection dependency unavailable ({exc.name})") from exc
 
@@ -89,10 +142,22 @@ def scan(job, request, on_error, on_event):
         )
         local_archive = work / job.archive.name
         local_archive.write_bytes(archived)
+
+        def archive_compatibility(renamed, excluded):
+            require(not job.eligible.intersection(excluded), "excluded source is in audit scope")
+            for name in excluded:
+                if name in job.sources:
+                    under(source, name).unlink()
+            on_event("archive_compatibility", [], renamed_contracts=renamed, excluded_sources=excluded)
+
         try:
-            falcon = load_falcon(local_archive)
+            if backend == "slither":
+                analysis = load_slither(local_archive, protected=job.eligible,
+                                        on_compatibility=archive_compatibility)
+            else:
+                analysis = load_falcon(local_archive)
         except Exception as exc:
-            raise Invalid(f"Falcon archive load failed ({reason(exc)})") from exc
+            raise Invalid(f"{backend.title()} archive load failed ({reason(exc)})") from exc
 
         def relative_unit(unit):
             return [
@@ -143,6 +208,7 @@ def scan(job, request, on_error, on_event):
                     on_error=error,
                     on_event=observe,
                     workers=FUNCTIONS,
+                    locate_overloads=backend == "slither",
                 )
             )
         except (OSError, ValueError) as exc:
@@ -153,11 +219,12 @@ def scan(job, request, on_error, on_event):
             intermediate,
             graph,
             metadata,
-            falcon,
+            analysis,
             ask=ask,
             on_error=error,
             on_event=observe,
             emit_table=False,
+            run_static_check=run_static_check,
         )
         report = utils.convert_output(
             findings,
@@ -257,7 +324,8 @@ def active(out, job, marker, impacts):
         return None
 
 
-def run(job, out, session, transport, impacts, save_prompts=False):
+def run(job, out, session, transport, impacts, save_prompts=False, *,
+        backend=DEFAULT_STATIC_BACKEND):
     folder = session / "detection" / job.repo_id
     path = folder / "trace.jsonl"
     journal = Journal(
@@ -325,7 +393,9 @@ def run(job, out, session, transport, impacts, save_prompts=False):
     report, native_path = None, None
     state = {}
     try:
-        report, state["candidate_functions"] = scan(job, request, on_error, event)
+        report, state["candidate_functions"] = scan(
+            job, request, on_error, event, backend=backend
+        )
         validate_report(job, report, impacts)
         state["status"] = "completed_with_errors" if errors else "completed"
         state["native_findings"] = len(report["results"])

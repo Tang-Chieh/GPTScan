@@ -78,7 +78,7 @@ class AmbiguousFunction(ValueError):
 
 def ask_whether_has_vul_with_scenario_v9(
     src_folder: str, rules: List[dict], *, eligible=None, callgraph_output="callgraph.json",
-    ask=None, on_error=None, on_event=None, workers=1,
+    ask=None, on_error=None, on_event=None, workers=1, locate_overloads=False,
 ) -> Tuple[Dict[str, str], CallGraph, Dict]:
     cg = CallGraph(src_folder, output=callgraph_output)
     file_func_question_map = {}
@@ -114,22 +114,27 @@ def ask_whether_has_vul_with_scenario_v9(
         file_func_question_map[file] = {}
         for contract in cg.files[file]["subcontracts"]:
             meta_data["contracts"] += 1
-            file_func_question_map[file][contract["name"]] = {}
+            functions = file_func_question_map[file][contract["name"]] = {}
             overloads = Counter(func["name"] for func in contract["functions"])
+            locatable = {
+                name for name, count in overloads.items()
+                if locate_overloads and count > 1 and not cg.get_callers(name)
+                and len({f["loc"]["start"] for f in contract["functions"] if f["name"] == name}) == count
+            }
             for func in contract["functions"]:
                 meta_data["functions"] += 1
-                file_func_question_map[file][contract["name"]
-                                             ][func["name"]] = {}
+                name = func["name"]
+                # The Java graph has name-only edges. A source position identifies the
+                # declaration when there are no such edges to disambiguate.
+                key = f"{name}@{func['loc']['start']}" if name in locatable else name
+                details = functions[key] = {}
                 # ignore functions with only one line
                 if int(func["loc"]["start"].split(":")[0]) == int(func["loc"]["end"].split(":")[0]):
                     continue
                 func_text = "\n".join(open(file).read().splitlines()[int(
                     func["loc"]["start"].split(":")[0])-1:int(func["loc"]["end"].split(":")[0])])
                 func_text_without_def = func_text[func_text.index("{")+1:func_text.rindex("}")]
-                file_func_question_map[file][contract["name"]
-                                             ][func["name"]]["source"] = func_text
-                file_func_question_map[file][contract["name"]
-                                             ][func["name"]]["data"] = []
+                details.update(source=func_text, data=[])
                 # if file in folder test
                 paths = list(map(lambda x: x.lower(), os.path.split(file)))
                 if "test" in paths or "tests" in paths or "testing" in paths or "unittest" in paths or "unit_test" in paths or "unit tests" in paths or "unit_testing" in paths:
@@ -282,11 +287,10 @@ def ask_whether_has_vul_with_scenario_v9(
 
                     # if satisfy all the condition
                     if (((func_not_flag and func_name_flag and func_param_flag and func_content_flag and func_reachable_flag and func_public_flag) and and_filter_enabled_at_least_one_flag) or func_contain_any_flag) and function_not_inside_flag and function_not_contain_any_flag and check_only_modifier_flag:
-                        file_func_question_map[file][contract["name"]][func["name"]]["data"].append(
-                            rule)
+                        details["data"].append(rule)
                         meta_data["rules_types_for_step_1"].add(rule["name"])
-                        if eligible is not None and file in eligible and overloads[func["name"]] > 1:
-                            ambiguous.add((file, contract["name"], func["name"]))
+                        if eligible is not None and file in eligible and overloads[name] > 1 and name not in locatable:
+                            ambiguous.add((file, contract["name"], key))
 
     if on_error is not None:
         for unit in sorted(ambiguous):

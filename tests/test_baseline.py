@@ -415,7 +415,8 @@ def test_detection_journal_links_candidate_to_finding(tmp_path, monkeypatch):
     out = tmp_path / "out"
     session = out / "sessions/initial"
     report, trace, marker = detection.run(
-        scan_job, out, session, reporter, {"first-deposit": "impact"}, True
+        scan_job, out, session, reporter, {"first-deposit": "impact"}, True,
+        backend="falcon",
     )
     assert trace["status"] == "completed", trace
     assert len(report["results"]) == 1
@@ -558,11 +559,13 @@ def setup(tmp_path, monkeypatch):
             dataset, "prepare", lambda checkout, snapshot, key, name: job(key, tmp_path)
         )
         fake = Obj(
-            calls=[], evaluations=[], fail=set(), judge_fail=set(), detections=[]
+            calls=[], evaluations=[], fail=set(), judge_fail=set(), detections=[],
+            detection_backends=[],
         )
 
-        def scan(job, request, on_error, on_event):
+        def scan(job, request, on_error, on_event, *, backend):
             fake.detections.append(job.repo_id)
+            fake.detection_backends.append(backend)
             return reports[job.repo_id], count
 
         monkeypatch.setattr(detection, "scan", scan)
@@ -671,6 +674,8 @@ def test_recovery(setup):
     fake = setup()
     fake.fail.add("repo0-1")
     assert fake.run()["status"] == "needs_recovery"
+    assert read(fake.out / "provenance.json")["config"]["static_backend"] == "slither"
+    assert fake.detection_backends == ["slither"]
     assert not fake.evaluations
     assert not (
         fake.out / "sessions/initial/reporting/llm/predictions/repo0.json"
@@ -715,8 +720,9 @@ def test_recovery(setup):
 def test_empty_and_failed_are_distinct(setup):
     fake = setup(0, 2)
     fake.reports["repo1"]["success"] = False
-    result = fake.run()
+    result = fake.run(static_backend="falcon")
     assert result["repos"]["repo1"]["status"] == "failed"
+    assert read(fake.out / "provenance.json")["config"]["static_backend"] == "falcon"
     assert (
         read(fake.out / "sessions/initial/reporting/llm/predictions/repo0.json")[
             "predictions"
@@ -725,6 +731,8 @@ def test_empty_and_failed_are_distinct(setup):
     )
     assert not fake.calls and not fake.evaluations
     fake.reports["repo1"]["success"] = True
+    with pytest.raises(Invalid, match="configuration changed"):
+        fake.run(mode="recovery", static_backend="slither")
     recovered = fake.run(mode="recovery", repo_ids=["repo1"])
     assert recovered["status"] == "completed"
     assert (
@@ -733,6 +741,7 @@ def test_empty_and_failed_are_distinct(setup):
     )
     assert recovered["repos"]["repo1"]["llm"]["prediction"].split("/")[1] != "initial"
     assert not fake.calls
+    assert fake.detection_backends == ["falcon"] * 3
 
 
 def test_parallel_order_and_limits(setup):
@@ -782,7 +791,7 @@ def test_pinned_scar_offline(tmp_path, monkeypatch):
         pytest.skip("set GPTSCAN_TEST_SCAR_DIR for pinned SCAR integration")
     selection = dataset.select(Path(checkout))
 
-    def scan(job, request, on_error, on_event):
+    def scan(job, request, on_error, on_event, *, backend):
         return (
             native(0)
             | dict(
@@ -873,7 +882,7 @@ def test_detection_attempts_are_counted_once_and_retried(setup, monkeypatch):
         assert len(fake.detections) >= 2
         return original(**kwargs)
 
-    def scan(job, request, on_error, on_event):
+    def scan(job, request, on_error, on_event, *, backend):
         fake.detections.append(job.repo_id)
         try:
             request(job.repo_id, "property", ["A.sol", "A", "demo"])

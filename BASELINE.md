@@ -25,12 +25,14 @@ java -version
 ```bash
 python3.12 -m venv .venv-baseline
 .venv-baseline/bin/python -m pip install -r requirements-baseline.txt pytest
-.venv-baseline/bin/python -m pip install --no-deps \
-  'falcon-analyzer @ git+https://github.com/MetaTrustLabs/falcon-metatrust.git@93c1be7914f24e5567ff17da45be6f87b506c069'
-.venv-baseline/bin/python -m pytest -q tests/
 ```
 
-Falcon 的套件 metadata 指定舊版 OpenAI SDK。`--no-deps` 安裝固定版本的 Falcon，由 `requirements-baseline.txt` 提供實際執行需要的依賴和 baseline 的 OpenAI 2.x SDK。
+Slither 隨 baseline 依賴安裝。若要使用 Falcon backend、執行舊版 CLI 或比對兩個 backend，再安裝固定版本的 Falcon。其套件 metadata 指定舊版 OpenAI SDK，因此用 `--no-deps` 安裝。
+
+```bash
+.venv-baseline/bin/python -m pip install --no-deps \
+  'falcon-analyzer @ git+https://github.com/MetaTrustLabs/falcon-metatrust.git@93c1be7914f24e5567ff17da45be6f87b506c069'
+```
 
 ## 執行
 
@@ -50,12 +52,18 @@ Falcon 的套件 metadata 指定舊版 OpenAI SDK。`--no-deps` 安裝固定版�
 
 新 run 使用未建立的 output directory。可重複指定 `--repo-id`，省略時執行全部選定 repos。`--model` 由 Detection 和 B 共用，`--judge-model` 獨立設定，兩者預設皆為 `gpt-5.6-luna`。OAuth credential 由 SCAR provider 管理，可用 `--oauth-credential-file` 指定。Detection 和 B 會將必要的 source context 送給 provider，SCAR Judge 會送出評分所需資料。請使用獲准傳送的 source。
 
+新 run 預設使用 Slither。可用 `--static-backend falcon` 選擇 Falcon。`provenance.json` 記錄所選 backend 和版本，recovery 沿用原 run 的 backend。切換 backend 時需建立新 run。
+
 1. **Preparation** 驗證 SCAR archive、source hashes 和 audit scope。
-2. **Detection** 使用同一份 archive 的 compilation context 和 source snapshot 執行上游 GPTScan，依 audit scope 選擇 candidate functions。每個 repo 寫入一份含 repo-relative path、contract、function、行號及 source SHA-256 的 native report。Falcon 載入錯誤與局部分析失敗可在狀態及 trace 中查閱。
+2. **Detection** 使用同一份 archive 的 compilation context 和 source snapshot 執行上游 GPTScan，依 audit scope 選擇 candidate functions。每個 repo 寫入一份含 repo-relative path、contract、function、行號及 source SHA-256 的 native report。Backend 載入錯誤與局部分析失敗可在狀態及 trace 中查閱。
 3. **Reporting** 等待 Detection 階段結束。Option A 使用原始 template 文字與 YAML impact。Option B 使用同一筆 finding 和對應 contract source 改寫四個文字欄位，最多並行 4 個 repos、每個 repo 3 筆 findings。零 findings 會為兩組寫出空 predictions。
 4. **Evaluation** 在選定 repos 的兩組 predictions 通過配對和 schema 驗證後，各跑一次 SCAR Judge。
 
 Detection 最多並行 2 個 repos，每個 repo 最多 3 個 candidate functions。單一 function 的 LLM requests 依資料相依順序執行，static confirmation 在該 repo 內依序處理。
+
+Slither 以 strict mode 載入 archive。若同名 contract 造成解析失敗，runner 會在記憶體中依 compiler declaration ID 區分名稱。若之後只卡在 production import closure 以外的 test 或 script，就排除這些檔案的 AST 和 CallGraph 輸入。完整 audit scope 及其 imports 仍會保留。這兩項調整會寫入 Detection trace 的 `archive_compatibility` 事件，原始 archive 和 source bytes 維持原樣。
+
+若 CallGraph 沒有指向 overloaded function 的 name-only caller edge，Slither backend 會以原始檔案和宣告位置分開分析每個 overload。有 caller edge 而無法判定指向哪個 overload 時，runner 仍會回報 ambiguity。
 
 全量執行時，沿用 baseline runner 並省略 `--repo-id`。
 

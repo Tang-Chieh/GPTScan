@@ -238,13 +238,14 @@ class CallGraph:
 
 
     def get_function_detail(self, file:str, contract:str, function:str):
+        name, _, start = function.partition("@")
         for file_ in self.files:
             if self.get_rel_path(file) == self.get_rel_path(file_):
                 data = self.files[file_]
                 for contract_ in data["subcontracts"]:
                     if contract_["name"] == contract:
                         for func in contract_["functions"]:
-                            if func["name"] == function:
+                            if func["name"] == name and (not start or func["loc"]["start"] == start):
                                 return func
                             
     

@@ -1,16 +1,22 @@
 import logging
 logger = logging.getLogger(__name__)
-from falcon import Falcon
+from dataclasses import dataclass
 from typing import List
 import re
 import rich
 if __package__:
-    from . import falcon_adapter, rich_utils
+    from . import rich_utils
 else:
-    import falcon_adapter
     import rich_utils
 
 console = rich.get_console()
+
+
+@dataclass(frozen=True)
+class FunctionLocation:
+    name: str
+    path: str
+    line: int
 
 # Could return None
 def __has_check(var:str, text):
@@ -93,7 +99,19 @@ def __emit_at_end(function:str, text:str):
 def __in_code(pattern:str, text:str):
     return pattern.lower() in text.lower()
 
-def run_static_check(checker:str, args, function_name:str, falcon:Falcon, text:str, *, emit_table=True) -> bool:
+def _falcon_adapter():
+    if __package__:
+        from . import falcon_adapter
+    else:
+        import falcon_adapter
+    return falcon_adapter
+
+
+def run_static_check(
+    checker: str, args, function_name: str, falcon, text: str, *,
+    emit_table=True, adapter=None,
+) -> bool:
+    analysis = falcon
     # if there is a vulnerability, return true
     match checker:
         case "find_data_dependency":
@@ -116,15 +134,17 @@ def run_static_check(checker:str, args, function_name:str, falcon:Falcon, text:s
                 if args[0] in line and 'return ' in line:
                     return True
                     
-            if falcon is None:
-                logger.warning("Falcon is not initialized, skipping data dependency check")
+            if analysis is None:
+                logger.warning("Static analysis is unavailable, skipping data dependency check")
                 return False
             
-            return falcon_adapter.find_data_dependency(args[0], args[1], function_name, falcon)
+            return (adapter or _falcon_adapter()).find_data_dependency(
+                args[0], args[1], function_name, analysis
+            )
         
         case "first_deposit_check":
-            if falcon is None:
-                logger.warning("Falcon is not initialized, skipping first deposit check")
+            if analysis is None:
+                logger.warning("Static analysis is unavailable, skipping first deposit check")
                 return False
             varB = args[0]
             varC = args[1]
@@ -140,7 +160,9 @@ def run_static_check(checker:str, args, function_name:str, falcon:Falcon, text:s
             # check if (VariableB == 0) or in the else branch via __has_larger_check(varB, "0", text)) but need if
             checkB = __has_eq_check(varB, "0", text)
             # check VariableA = VariableC  or  mint(VariableC)
-            return checkB and falcon_adapter.first_deposit_check(varB, varC, varA, function_name, falcon)
+            return checkB and (adapter or _falcon_adapter()).first_deposit_check(
+                varB, varC, varA, function_name, analysis
+            )
         
         case "has_check":
             init_value = None
@@ -189,11 +211,13 @@ def run_static_check(checker:str, args, function_name:str, falcon:Falcon, text:s
         case "call_arg_check":
             if emit_table:
                 console.print(rich_utils.make_args_table(args, "call_arg_check"))
-            if falcon is None:
-                logger.warning("Falcon is not initialized, skipping call arg check")
+            if analysis is None:
+                logger.warning("Static analysis is unavailable, skipping call arg check")
                 return False
             check = __call_arg_check(args[0], args[1], text)
-            check |= falcon_adapter.is_arg_taint(args[0], 0, function_name, falcon)
+            check |= (adapter or _falcon_adapter()).is_arg_taint(
+                args[0], 0, function_name, analysis
+            )
             return check
         
         case "emit_at_end":

@@ -12,7 +12,6 @@ import subprocess
 import rich
 from rich.progress import Progress
 from rich.table import Table
-import falcon
 
 if __package__:
     from . import config as global_config, static_check, utils
@@ -77,6 +76,8 @@ def load_all_rules():
 
 
 def compile_project(abs_path:str):
+    import falcon
+
     # with Progress(transient=True) as progress:
     #     task = progress.add_task("Compiling", total=None, start=False)
     #     data = {
@@ -122,6 +123,15 @@ def validate_arguments(rule, answer, raw):
             value.lower() in answer[key].lower() for value in excluded
         ):
             raise ArgumentRejected("exclude_variable")
+
+
+def _checker_function(cg, file, key):
+    name, _, position = key.partition("@")
+    if not position:
+        return key
+    return static_check.FunctionLocation(
+        name=name, path=cg.get_rel_path(file), line=int(position.split(":")[0])
+    )
 
 
 def confirm_findings(
@@ -234,7 +244,7 @@ def confirm_findings(
                                                 filtered=answer, checker_args=args, outcome="advance_to_static_confirmation")
                                         failing_stage = "static_confirmation"
                                         res_1 = run_static_check(
-                                            checker, args, function1, falcon_instance,
+                                            checker, args, _checker_function(cg, file, function1), falcon_instance,
                                             function1_text, emit_table=emit_table,
                                         )
                                         observe("static_confirmation", subject=subject, checker=checker, result=bool(res_1))
@@ -313,7 +323,9 @@ def confirm_findings(
                                                 checker_args=args, outcome="advance_to_static_confirmation")
                                         failing_stage = "static_confirmation"
                                         res_2 = run_static_check(
-                                            checker, args, function2_func, falcon_instance,
+                                            checker, args,
+                                            _checker_function(cg, function2_file, function2_func),
+                                            falcon_instance,
                                             function2_text, emit_table=emit_table,
                                         )
                                         observe("static_confirmation", subject=subject, checker=checker, result=bool(res_2))
