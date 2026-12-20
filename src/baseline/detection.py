@@ -256,6 +256,21 @@ def validate_report(job, report, impacts):
             )
 
 
+def emit_findings(report, event):
+    for index, row in enumerate(report["results"]):
+        unit = [
+            location[key]
+            for location in row["affectedFiles"]
+            for key in ("filePath", "contract", "function")
+        ]
+        event(
+            "finding",
+            unit,
+            rule_id=row["code"],
+            finding_id=reporting.identity(index, row)["finding_id"],
+        )
+
+
 def read_trace(path, input_hash, repo_id, session):
     rows, torn = read_journal(path)
     header, last = rows[0], rows[-1]
@@ -399,18 +414,7 @@ def run(job, out, session, transport, impacts, save_prompts=False, *,
         validate_report(job, report, impacts)
         state["status"] = "completed_with_errors" if errors else "completed"
         state["native_findings"] = len(report["results"])
-        for index, row in enumerate(report["results"]):
-            unit = [
-                location[key]
-                for location in row["affectedFiles"]
-                for key in ("filePath", "contract", "function")
-            ]
-            event(
-                "finding",
-                unit,
-                rule_id=row["code"],
-                finding_id=reporting.identity(index, row)["finding_id"],
-            )
+        emit_findings(report, event)
         native_path = folder / (
             "partial_native_report.json" if errors else "native_report.json"
         )

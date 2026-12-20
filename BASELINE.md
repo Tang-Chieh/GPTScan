@@ -114,3 +114,14 @@ Trace 預設保存 source 參照與 prompt hash。加上 `--save-prompts` 會在
 ## 離線驗收
 
 單元和整合測試使用 synthetic reports、fake provider 或 mock HTTP stream。另可設定 `GPTSCAN_TEST_SCAR_DIR=/path/to/SCAR`，用完整的 v2 archives 執行 pinned validator 和空 predictions 的 SCAR Evaluation。空 predictions 無需 Judge model request。
+
+若兩個 backend 都已安裝，可用既有 run 的 Detection trace 離線比對 Falcon 與 Slither。命令會核對 archive、trace 和每筆 prompt 的 hash，重播已保存的回覆，並比對判定、錯誤事件與 native report。
+
+```bash
+.venv-baseline/bin/python -m scripts.compare_static_backends \
+  --scar-dir /path/to/SCAR \
+  --run-dir baseline-output/d4617fb-1 \
+  --output baseline-output/slither-parity-d4617fb-1.json
+```
+
+要另外驗證三個 checker 的正反案例，可設定 `GPTSCAN_TEST_SOLC=/path/to/solc` 後執行 `pytest tests/test_static_backends.py`。
