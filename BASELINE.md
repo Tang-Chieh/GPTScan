@@ -93,6 +93,8 @@ jq -c 'select(.candidate_id == "<candidate-id>") |
 
 先用 `finish` 確認 Detection 是否完成，以及實際有多少 findings，再沿 candidate 查它停在哪個 stage。`request.status: "completed"` 表示收到 LLM 回覆；`static_confirmation` 的 `outcome: "rejected"` 表示該 rule 未通過 confirmation。要追查輸入，對照 `scenario` 的 `questions` 與 `parsed`、`arguments` 的 `parsed`、`filtered` 和 `checker_args`。
 
+有效 JSON 的參數若未通過 rule 的描述或變數篩選，會記為 `arguments` 的 `rejected`。無法解析的參數 JSON 最多會向模型再請求兩次，連續失敗仍記為 Detection error。每次請求都會保留在 trace 和 usage 統計。
+
 Trace 預設保存 source 參照與 prompt hash。加上 `--save-prompts` 會在該次執行把完整 Detection prompt 和 instructions 寫入 `prompts/<sha256>.txt`。相同文字共用一份檔案。
 
 `active_result_usage` 計入最終採用的 Detection 和 B 結果。`total_consumed_usage` 計入本次 run 的 Detection 與 Reporting 已送出 requests，包含失敗與 recovery。一次共用 Detection 在實際消耗只算一次。Provider 欄位缺值時搭配 coverage 解讀 known subtotal。Evaluation 在 baseline 計量停止後執行。

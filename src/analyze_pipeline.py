@@ -618,27 +618,54 @@ def ask_for_static(prompts, source, answer_keys, *, ask=ask_with_timeout):
     answer = split_answer_section(answer_keys, res)
     return answer
 
+class InvalidArgumentResponse(ValueError):
+    """The model's argument response does not have the requested JSON shape."""
+
+
+_ARGUMENT_JSON_RETRIES = 2
+
+
+def _argument_json(prompt, ask, parse):
+    for attempt in range(_ARGUMENT_JSON_RETRIES + 1):
+        response = ask(prompt if attempt == 0 else (
+            prompt + "\n\nThe preceding answer could not be parsed in the requested JSON format. "
+            "Return one JSON object only, with the requested keys and escaped quotes in string values."
+        )).strip()
+        try:
+            fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", response, re.I | re.S)
+            payload = (fenced[1] if fenced else response).strip()
+            data, end = json.JSONDecoder().raw_decode(payload)
+            tail = payload[end:].strip()
+            if not isinstance(data, dict) or "{" in tail or (fenced and tail):
+                raise InvalidArgumentResponse("expected one JSON object for checker arguments")
+            return parse(data)
+        except (json.JSONDecodeError, InvalidArgumentResponse) as exc:
+            if attempt == _ARGUMENT_JSON_RETRIES:
+                raise InvalidArgumentResponse("invalid checker argument JSON after retries") from exc
+
+
 def ask_for_static_json(prompts, source, answer_keys, *, ask=ask_with_timeout):
-    res = ask(prompts+"\n"+source)
-    # process answer
-    answer = {}
-    data = json.loads(res[:res.rindex("}")+1])
-    for key in answer_keys:
-        if key in data:
-            have_result_flag = False
-            for value in data[key]:
-                answer[key] = value
-                have_result_flag = True
-                break
-            if not have_result_flag:
-                answer[key] = None
-        else:
-            answer[key] = None
-    return answer, data
+    def parse(data):
+        if data and not any(key in data for key in answer_keys):
+            raise InvalidArgumentResponse("missing checker argument keys")
+        answer = {}
+        for key in answer_keys:
+            choices = data.get(key, {})
+            if not isinstance(choices, dict) or any(not isinstance(v, str) for v in choices.values()):
+                raise InvalidArgumentResponse("expected a mapping of variable names to descriptions")
+            answer[key] = next(iter(choices), None)
+        return answer, data
+
+    return _argument_json(prompts + "\n" + source, ask, parse)
+
 
 def ask_for_static_json_single(prompts, source, answer_key, *, ask=ask_with_timeout):
-    res = ask(prompts+"\n"+source)
-    data = json.loads(res[:res.rindex("}")+1])
-    return {answer_key: list(data.values())[0]}
+    def parse(data):
+        value = next(iter(data.values()), None)
+        if len(data) != 1 or not isinstance(value, str):
+            raise InvalidArgumentResponse("expected one string for the checker argument")
+        return {answer_key: value}
+
+    return _argument_json(prompts + "\n" + source, ask, parse)
 
 

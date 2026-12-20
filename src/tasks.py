@@ -106,15 +106,35 @@ def compile_project(abs_path:str):
     return falcon.Falcon(abs_path)
 
 
+class ArgumentRejected(ValueError):
+    """A valid argument response did not pass a rule's filter."""
+
+
+def validate_arguments(rule, answer, raw):
+    for key, groups in rule.get("validate_description", {}).items():
+        description = raw.get(key, {}).get(answer[key])
+        if description is not None and not all(
+            any(word.lower() in description.lower() for word in group) for group in groups
+        ):
+            raise ArgumentRejected("validate_description")
+    for key, excluded in rule.get("exclude_variable", {}).items():
+        if answer[key] is not None and any(
+            value.lower() in answer[key].lower() for value in excluded
+        ):
+            raise ArgumentRejected("exclude_variable")
+
+
 def confirm_findings(
     res, cg, meta_data, falcon_instance, *, ask=None, on_error=None, on_event=None,
-    emit_table=True,
+    emit_table=True, run_static_check=None,
 ):
     """Run the existing rule argument extraction and static checks."""
     if __package__:
         from . import analyze_pipeline
     else:
         import analyze_pipeline
+    if run_static_check is None:
+        run_static_check = static_check.run_static_check
     final_result = {}
     # logger.info(res)
     for file in res:
@@ -183,28 +203,7 @@ def confirm_findings(
                                         else:
                                             if "format" in vul["static"] and vul["static"]["format"] == "json":
                                                 answer, raw = analyze_pipeline.ask_for_static_json(vul["static"]["prompt"], function1_text, vul["static"]["output_keys"], ask=argument_request)
-                                                if "validate_description" in vul["static"]:
-                                                    for to_validate_key, to_validate_values in vul["static"]["validate_description"].items():
-                                                        validate_flag = True
-                                                        if to_validate_key in raw and answer[to_validate_key] in raw[to_validate_key]:
-                                                            for v_line in to_validate_values:
-                                                                v_line_flag = False
-                                                                for v in v_line:
-                                                                    if v.lower() in raw[to_validate_key][answer[to_validate_key]].lower():
-                                                                        v_line_flag = True
-                                                                        break
-                                                                validate_flag = validate_flag and v_line_flag
-                                                        if validate_flag == False:
-                                                            raise Exception("The description of variable did not pass the `validate_description` validation")
-                                                if "exclude_variable" in vul["static"]:
-                                                    for to_exclude_key, to_exclude_values in vul["static"]["exclude_variable"].items():
-                                                        validate_flag = True
-                                                        for var in to_exclude_values:
-                                                            if var.lower() in answer[to_exclude_key].lower():
-                                                                validate_flag = False
-                                                                break
-                                                        if validate_flag == False:
-                                                            raise Exception("The description of variable did not pass the `exclude_variable` validation")
+                                                validate_arguments(vul["static"], answer, raw)
                                             elif "format" in vul["static"] and vul["static"]["format"] == "json_single":
                                                 answer = analyze_pipeline.ask_for_static_json_single(vul["static"]["prompt"], function1_text, vul["static"]["output_keys"][0], ask=argument_request)
                                             elif "format" in vul["static"] and vul["static"]["format"] == "not_need":
@@ -234,12 +233,16 @@ def confirm_findings(
                                         observe("arguments", subject=subject, parsed=answer if before_filter is None else before_filter,
                                                 filtered=answer, checker_args=args, outcome="advance_to_static_confirmation")
                                         failing_stage = "static_confirmation"
-                                        res_1 = static_check.run_static_check(
+                                        res_1 = run_static_check(
                                             checker, args, function1, falcon_instance,
                                             function1_text, emit_table=emit_table,
                                         )
                                         observe("static_confirmation", subject=subject, checker=checker, result=bool(res_1))
                                         function1_tmp_result[vul["name"]] = res_1
+                                    except ArgumentRejected as exc:
+                                        observe("arguments", subject=subject, outcome="rejected",
+                                                reason=str(exc))
+                                        function1_tmp_result[vul["name"]] = False
                                     except Exception as exc:
                                         if on_error is not None:
                                             on_error(failing_stage, context_unit, exc)
@@ -280,28 +283,7 @@ def confirm_findings(
                                         else:
                                             if "format" in vul["static"] and vul["static"]["format"] == "json":
                                                 answer, raw = analyze_pipeline.ask_for_static_json(vul["static"]["prompt"], function2_text, vul["static"]["output_keys"], ask=argument_request)
-                                                if "validate_description" in vul["static"]:
-                                                    for to_validate_key, to_validate_values in vul["static"]["validate_description"].items():
-                                                        validate_flag = True
-                                                        if to_validate_key in raw and answer[to_validate_key] in raw[to_validate_key]:
-                                                            for v_line in to_validate_values:
-                                                                v_line_flag = False
-                                                                for v in v_line:
-                                                                    if v.lower() in raw[to_validate_key][answer[to_validate_key]].lower():
-                                                                        v_line_flag = True
-                                                                        break
-                                                                validate_flag = validate_flag and v_line_flag
-                                                        if validate_flag == False:
-                                                            raise Exception("The description of variable did not pass the validation")
-                                                if "exclude_variable" in vul["static"]:
-                                                    for to_exclude_key, to_exclude_values in vul["static"]["exclude_variable"].items():
-                                                        validate_flag = True
-                                                        for var in to_exclude_values:
-                                                            if var.lower() in answer[to_exclude_key].lower():
-                                                                validate_flag = False
-                                                                break
-                                                        if validate_flag == False:
-                                                            raise Exception("The description of variable did not pass the `exclude_variable` validation")
+                                                validate_arguments(vul["static"], answer, raw)
                                             elif "format" in vul["static"] and vul["static"]["format"] == "json_single":
                                                 answer = analyze_pipeline.ask_for_static_json_single(vul["static"]["prompt"], function2_text, vul["static"]["output_keys"][0], ask=argument_request)
                                             elif "format" in vul["static"] and vul["static"]["format"] == "not_need":
@@ -330,11 +312,15 @@ def confirm_findings(
                                         observe("arguments", subject=subject, parsed=answer,
                                                 checker_args=args, outcome="advance_to_static_confirmation")
                                         failing_stage = "static_confirmation"
-                                        res_2 = static_check.run_static_check(
+                                        res_2 = run_static_check(
                                             checker, args, function2_func, falcon_instance,
                                             function2_text, emit_table=emit_table,
                                         )
                                         observe("static_confirmation", subject=subject, checker=checker, result=bool(res_2))
+                                    except ArgumentRejected as exc:
+                                        observe("arguments", subject=subject, outcome="rejected",
+                                                reason=str(exc))
+                                        res_2 = False
                                     except Exception as exc:
                                         if on_error is not None:
                                             on_error(failing_stage, context_unit, exc)
