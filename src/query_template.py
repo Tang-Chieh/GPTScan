@@ -394,3 +394,6 @@ def prompt_multiple_choice_scenarios(scenarios:List[str], code:str) -> str:
     question_template += f'\n{code}'
     
     return question_template
+
+
+SYSTEM_MESSAGE = "You are a smart contract auditor. You will be asked questions related to code properties. You can mimic answering them in the background five times and provide me with the most frequently appearing answer. Furthermore, please strictly adhere to the output format specified in the question; there is no need to explain your answer."

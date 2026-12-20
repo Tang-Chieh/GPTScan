@@ -9,11 +9,12 @@ import tiktoken
 from multiprocessing import Value
 import rich
 import rich_utils
+from query_template import SYSTEM_MESSAGE
 logger = logging.getLogger(__name__)
 
 console = rich.get_console()
 
-SYSTEM_MESSAGE = "You are a smart contract auditor. You will be asked questions related to code properties. You can mimic answering them in the background five times and provide me with the most frequently appearing answer. Furthermore, please strictly adhere to the output format specified in the question; there is no need to explain your answer."
+
 
 encoder = tiktoken.get_encoding("cl100k_base")
 encoder = tiktoken.encoding_for_model("gpt-3.5-turbo")
