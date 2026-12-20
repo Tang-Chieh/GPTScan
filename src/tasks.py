@@ -2,13 +2,9 @@ import yaml
 import os
 import logging
 from typing import Dict, List, Tuple
-import config as global_config
 import datetime
 import json
-import falcon_adapter
 import traceback
-import static_check
-import utils
 import sys
 import time
 import argparse
@@ -16,8 +12,14 @@ import subprocess
 import rich
 from rich.progress import Progress
 from rich.table import Table
-from rich_utils import *
 import falcon
+
+if __package__:
+    from . import config as global_config, static_check, utils
+else:
+    import config as global_config
+    import static_check
+    import utils
 
 logger = logging.getLogger(__name__)
 
@@ -104,41 +106,15 @@ def compile_project(abs_path:str):
     return falcon.Falcon(abs_path)
 
 
-def simple_cli():
-    start_time = time.time()
-
-    parser = argparse.ArgumentParser(
-                    prog='GPTScan',
-                    description='GPTScan is an AI based smart contract vulnerability scanner.')
-    parser.add_argument("-s", "--source", help="The source code directory", required=True)
-    # not need ast, compile first
-    # parser.add_argument("-a", "--ast", help="The AST directory", required=True)
-    parser.add_argument("-o", "--output", help="The output file", required=True)
-    parser.add_argument("-k", "--gptkey", help="The OpenAI API key", required=True)
-    
-    
-    scan_rules = load_all_rules()
-    console.log(f"Loaded [bold green]{len(scan_rules)}[/bold green] rules")
-    
-    source_dir = parser.parse_args().source
-
-    try:
-        falcon_instance = compile_project(source_dir)
-    except:
-        console.log(traceback.format_exc())
-        console.log("Compile [bold red]failed[/bold red].")
-        console.log("[yellow]Since the compilation is failed, some static analysis tool may not be enabled, which may cause lower precision and recall.[/yellow]")
-        falcon_instance = None
-    output_file = parser.parse_args().output
-    gptkey = parser.parse_args().gptkey
-
-    os.environ["OPENAI_API_KEY"] = gptkey
-
-    import analyze_pipeline
-    import chatgpt_api
-
-    res, cg, meta_data = analyze_pipeline.ask_whether_has_vul_with_scenario_v9(
-        source_dir, scan_rules)
+def confirm_findings(
+    res, cg, meta_data, falcon_instance, *, ask=None, on_error=None, on_event=None,
+    emit_table=True,
+):
+    """Run the existing rule argument extraction and static checks."""
+    if __package__:
+        from . import analyze_pipeline
+    else:
+        import analyze_pipeline
     final_result = {}
     # logger.info(res)
     for file in res:
@@ -147,12 +123,29 @@ def simple_cli():
             for contract in res[file]:
                 for function1 in res[file][contract]:
                     
+                    def request_arguments(prompt):
+                        nonlocal argument_step
+                        argument_step += 1
+                        if on_event is None:
+                            return ask(prompt, "arguments", context_unit)
+                        return ask(
+                            prompt, "arguments", context_unit, rule_id=vul["name"],
+                            subject=subject, argument_step=argument_step,
+                        )
+
+                    def observe(stage, **details):
+                        if on_event is not None:
+                            on_event(stage, context_unit, rule_id=vul["name"], **details)
+
                     # I think should first ask for function 1
                     # this is a key value map for vul -> result
                     function1_tmp_result = {}
 
                     for function2 in res[file][contract][function1]:
+                        caller = () if function2 == "__ONLY_FUNCTION__" else tuple(function2.split("!!!"))
+                        context_unit = (file, contract, function1, *caller)
                         confirmed_vuls = {}
+                        argument_request = request_arguments if ask else analyze_pipeline.ask_with_timeout
                         for vul in res[file][contract][function1][function2]["data"]:
                             meta_data["rules_types_for_static"].add(vul["name"])
                             # if the rule need static check
@@ -164,10 +157,15 @@ def simple_cli():
                                     function1_detail = cg.get_function_detail(file, contract, function1)
                                     function1_text = "\n".join(open(file).read().splitlines()[int(function1_detail['loc']['start'].split(":")[0])-1:int(function1_detail['loc']['end'].split(":")[0])])
                                     try:
+                                        subject, argument_step = "candidate", 0
+                                        answer, before_filter = None, None
+                                        failing_stage = "arguments"
                                         args = []
                                         checker = vul["static"]["rule"]["name"]
                                         if "multisteps" in vul["static"] and vul["static"]["multisteps"] == True:
-                                            answer = analyze_pipeline.ask_for_static_multistep(vul["static"]["prompt"], function1_text, vul["static"]["output_keys"])
+                                            answer = analyze_pipeline.ask_for_static_multistep(vul["static"]["prompt"], function1_text, vul["static"]["output_keys"], ask=argument_request)
+                                            if on_event is not None:
+                                                before_filter = {key: list(values) for key, values in answer.items()}
                                             if "filter" in vul["static"]:
                                                 for filter_variable in vul["static"]["filter"]:
                                                     if filter_variable in answer:
@@ -184,7 +182,7 @@ def simple_cli():
                                                         raise Exception("Filter variable not found")
                                         else:
                                             if "format" in vul["static"] and vul["static"]["format"] == "json":
-                                                answer, raw = analyze_pipeline.ask_for_static_json(vul["static"]["prompt"], function1_text, vul["static"]["output_keys"])
+                                                answer, raw = analyze_pipeline.ask_for_static_json(vul["static"]["prompt"], function1_text, vul["static"]["output_keys"], ask=argument_request)
                                                 if "validate_description" in vul["static"]:
                                                     for to_validate_key, to_validate_values in vul["static"]["validate_description"].items():
                                                         validate_flag = True
@@ -208,11 +206,11 @@ def simple_cli():
                                                         if validate_flag == False:
                                                             raise Exception("The description of variable did not pass the `exclude_variable` validation")
                                             elif "format" in vul["static"] and vul["static"]["format"] == "json_single":
-                                                answer = analyze_pipeline.ask_for_static_json_single(vul["static"]["prompt"], function1_text, vul["static"]["output_keys"][0])
+                                                answer = analyze_pipeline.ask_for_static_json_single(vul["static"]["prompt"], function1_text, vul["static"]["output_keys"][0], ask=argument_request)
                                             elif "format" in vul["static"] and vul["static"]["format"] == "not_need":
                                                 pass
                                             else:
-                                                answer = analyze_pipeline.ask_for_static(vul["static"]["prompt"], function1_text, vul["static"]["output_keys"])
+                                                answer = analyze_pipeline.ask_for_static(vul["static"]["prompt"], function1_text, vul["static"]["output_keys"], ask=argument_request)
 
                                         if "multisteps" not in vul["static"] or vul["static"]["multisteps"] == False:
                                             for arg in vul["static"]["rule"]["args"]:
@@ -233,17 +231,31 @@ def simple_cli():
                                                 else:
                                                     args.append(answer[arg])
 
-                                        res_1 = static_check.run_static_check(checker, args, function1, falcon_instance, function1_text)
+                                        observe("arguments", subject=subject, parsed=answer if before_filter is None else before_filter,
+                                                filtered=answer, checker_args=args, outcome="advance_to_static_confirmation")
+                                        failing_stage = "static_confirmation"
+                                        res_1 = static_check.run_static_check(
+                                            checker, args, function1, falcon_instance,
+                                            function1_text, emit_table=emit_table,
+                                        )
+                                        observe("static_confirmation", subject=subject, checker=checker, result=bool(res_1))
                                         function1_tmp_result[vul["name"]] = res_1
-                                    except:
-                                        logger.error(
-                                            "Static analysis failed: Invalid args")
-                                        logger.error(f"Current File: {file}, current function: {function1}, current vul: {vul['name']}")
-                                        logger.error(traceback.format_exc())
+                                    except Exception as exc:
+                                        if on_error is not None:
+                                            on_error(failing_stage, context_unit, exc)
+                                            observe(failing_stage, subject=subject, outcome="failed")
+                                        else:
+                                            logger.error(traceback.format_exc())
+                                            logger.error("Static analysis failed: Invalid args")
+                                            logger.error(f"Current File: {file}, current function: {function1}, current vul: {vul['name']}")
                                         # raise Exception(
                                         #     "Static analysis failed: Invalid args")
                                         function1_tmp_result[vul["name"]] = False
 
+
+                                else:
+                                    observe("static_confirmation", subject="candidate",
+                                            result=bool(function1_tmp_result[vul["name"]]), reused=True)
 
                                 # if function1 is asked, use the result directly
                                 # and ask for function2
@@ -252,6 +264,9 @@ def simple_cli():
                                     res_2 = False
                                 else:
                                     try:
+                                        subject, argument_step = "caller", 0
+                                        answer = None
+                                        failing_stage = "arguments"
                                         args = []
                                         checker = vul["static"]["rule"]["name"]
                                         function2_splitted = function2.split("!!!")
@@ -261,10 +276,10 @@ def simple_cli():
                                         function2_detail = cg.get_function_detail(function2_file, function2_contract, function2_func)
                                         function2_text = "\n".join(open(function2_file).read().splitlines()[int(function2_detail['loc']['start'].split(":")[0])-1:int(function2_detail['loc']['end'].split(":")[0])])
                                         if "multisteps" in vul["static"] and vul["static"]["multisteps"] == True:
-                                            answer = analyze_pipeline.ask_for_static_multistep(vul["static"]["prompt"], function2_text, vul["static"]["output_keys"])
+                                            answer = analyze_pipeline.ask_for_static_multistep(vul["static"]["prompt"], function2_text, vul["static"]["output_keys"], ask=argument_request)
                                         else:
                                             if "format" in vul["static"] and vul["static"]["format"] == "json":
-                                                answer, raw = analyze_pipeline.ask_for_static_json(vul["static"]["prompt"], function2_text, vul["static"]["output_keys"])
+                                                answer, raw = analyze_pipeline.ask_for_static_json(vul["static"]["prompt"], function2_text, vul["static"]["output_keys"], ask=argument_request)
                                                 if "validate_description" in vul["static"]:
                                                     for to_validate_key, to_validate_values in vul["static"]["validate_description"].items():
                                                         validate_flag = True
@@ -288,11 +303,11 @@ def simple_cli():
                                                         if validate_flag == False:
                                                             raise Exception("The description of variable did not pass the `exclude_variable` validation")
                                             elif "format" in vul["static"] and vul["static"]["format"] == "json_single":
-                                                answer = analyze_pipeline.ask_for_static_json_single(vul["static"]["prompt"], function2_text, vul["static"]["output_keys"][0])
+                                                answer = analyze_pipeline.ask_for_static_json_single(vul["static"]["prompt"], function2_text, vul["static"]["output_keys"][0], ask=argument_request)
                                             elif "format" in vul["static"] and vul["static"]["format"] == "not_need":
                                                 pass
                                             else:
-                                                answer = analyze_pipeline.ask_for_static(vul["static"]["prompt"], function2_text, vul["static"]["output_keys"])
+                                                answer = analyze_pipeline.ask_for_static(vul["static"]["prompt"], function2_text, vul["static"]["output_keys"], ask=argument_request)
 
                                         if "multisteps" not in vul["static"] or vul["static"]["multisteps"] == False:
                                             for arg in vul["static"]["rule"]["args"]:
@@ -312,20 +327,33 @@ def simple_cli():
                                                     args.append(arg["CONSTANT"])
                                                 else:
                                                     args.append(answer[arg])
-                                        res_2 = static_check.run_static_check(checker, args, function2_func, falcon_instance, function2_text)
-                                    except:
-                                        logger.error(
-                                            "Static analysis failed: Invalid args")
-                                        logger.error(f"Current File: {file}, current function: {function1}, current vul: {vul['name']}")
-                                        logger.error(traceback.format_exc())
+                                        observe("arguments", subject=subject, parsed=answer,
+                                                checker_args=args, outcome="advance_to_static_confirmation")
+                                        failing_stage = "static_confirmation"
+                                        res_2 = static_check.run_static_check(
+                                            checker, args, function2_func, falcon_instance,
+                                            function2_text, emit_table=emit_table,
+                                        )
+                                        observe("static_confirmation", subject=subject, checker=checker, result=bool(res_2))
+                                    except Exception as exc:
+                                        if on_error is not None:
+                                            on_error(failing_stage, context_unit, exc)
+                                            observe(failing_stage, subject=subject, outcome="failed")
+                                        else:
+                                            logger.error(traceback.format_exc())
+                                            logger.error("Static analysis failed: Invalid args")
+                                            logger.error(f"Current File: {file}, current function: {function1}, current vul: {vul['name']}")
                                         res_2 = False
                                 
 
                                 # if function1 and function2 are both asked, merge the result
-                                confirmed_vuls[vul["name"]]={"StaticAnalysis": function1_tmp_result[vul["name"]] or res_2}
+                                confirmed = function1_tmp_result[vul["name"]] or res_2
+                                confirmed_vuls[vul["name"]]={"StaticAnalysis": confirmed}
+                                observe("static_confirmation", outcome="accepted" if confirmed else "rejected")
 
                             else:
                                 confirmed_vuls[vul["name"]]={"StaticAnalysis": "Not Needed"}
+                                observe("static_confirmation", outcome="not_required")
                         if len(confirmed_vuls)>0:
                             if file not in final_result:
                                 final_result[file] = {}
@@ -334,6 +362,46 @@ def simple_cli():
                             if function1 not in final_result[file][contract]:
                                 final_result[file][contract][function1] = {}
                             final_result[file][contract][function1][function2] = confirmed_vuls
+    return final_result
+
+
+def simple_cli():
+    start_time = time.time()
+
+    parser = argparse.ArgumentParser(
+                    prog='GPTScan',
+                    description='GPTScan is an AI based smart contract vulnerability scanner.')
+    parser.add_argument("-s", "--source", help="The source code directory", required=True)
+    # not need ast, compile first
+    # parser.add_argument("-a", "--ast", help="The AST directory", required=True)
+    parser.add_argument("-o", "--output", help="The output file", required=True)
+    parser.add_argument("-k", "--gptkey", help="The OpenAI API key", required=True)
+    args = parser.parse_args()
+
+
+    scan_rules = load_all_rules()
+    console.log(f"Loaded [bold green]{len(scan_rules)}[/bold green] rules")
+
+    source_dir = args.source
+
+    try:
+        falcon_instance = compile_project(source_dir)
+    except:
+        console.log(traceback.format_exc())
+        console.log("Compile [bold red]failed[/bold red].")
+        console.log("[yellow]Since the compilation is failed, some static analysis tool may not be enabled, which may cause lower precision and recall.[/yellow]")
+        falcon_instance = None
+    output_file = args.output
+    gptkey = args.gptkey
+
+    os.environ["OPENAI_API_KEY"] = gptkey
+
+    import analyze_pipeline
+    import chatgpt_api
+
+    res, cg, meta_data = analyze_pipeline.ask_whether_has_vul_with_scenario_v9(
+        source_dir, scan_rules)
+    final_result = confirm_findings(res, cg, meta_data, falcon_instance)
 
     num_true = 0
     num_false = 0
@@ -357,7 +425,9 @@ def simple_cli():
                                 num_true += 1
 
     # json.dump(res, open(output_file, "w"), indent=4)
-    output_json = utils.convert_output(final_result, scan_rules, cg, source_dir)
+    output_json = utils.convert_output(
+        final_result, scan_rules, cg, source_dir,
+    )
 
     meta_data["used_time"]= time.time()-start_time  # 花费时间，单位为秒
     meta_data["vul_before_static"] = num_true + num_false   # 静态分析前，第二次交互为yes的数量，可能有重复（A和A+B）

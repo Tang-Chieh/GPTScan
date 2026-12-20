@@ -5,11 +5,13 @@ import logging
 import json
 from typing import List, Dict, Tuple, Set
 import re
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-whitelist = json.load(open("whitelist.json"))
-modifier_whitelist = json.load(open("modifier_whitelist.json"))
+ASSETS = Path(__file__).resolve().parents[1]
+whitelist = json.loads((ASSETS / "whitelist.json").read_text())
+modifier_whitelist = json.loads((ASSETS / "modifier_whitelist.json").read_text())
 
 def is_in_whitelist(contract_name: str, function_name: str, content: str, visibility: str) -> bool:
     signatures = generate_signatures(contract_name, function_name, content)
@@ -85,13 +87,13 @@ def is_in_modifier_whitelist(content: str) -> bool:
     return False
 
 class CallGraph:
-    def __init__(self, root:str) -> None:
+    def __init__(self, root:str, *, output="callgraph.json") -> None:
         self.root = root
         self.files = {}
         self.call_data = {}
 
         self.__parse_all_files()
-        self.__run_jar()
+        self.__run_jar(output)
 
         self.__clean()
     
@@ -100,7 +102,8 @@ class CallGraph:
 
     def __parse_all_files(self):
         for root, dirs, files in os.walk(self.root):
-            for file in files:
+            dirs.sort()
+            for file in sorted(files):
                 if "node_modules" in file or "node_modules" in root:
                     continue
                 skip_flag = False
@@ -141,10 +144,14 @@ class CallGraph:
                         continue
                     self.files[os.path.abspath(os.path.join(root, file))] = parseString(open(os.path.join(root, file), "r", encoding="utf-8", errors="ignore").read())
 
-    def __run_jar(self):
-        subprocess.run(["java", "-jar", "jars/SolidityCallgraph-1.0-SNAPSHOT-standalone.jar", self.root, "callgraph.json"], stdout=subprocess.DEVNULL)
-        self.call_data = json.load(open("callgraph.json", "r"))
-
+    def __run_jar(self, output):
+        jar = ASSETS / "jars/SolidityCallgraph-1.0-SNAPSHOT-standalone.jar"
+        subprocess.run(
+            ["java", "-jar", str(jar), self.root, str(output)],
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
+        self.call_data = json.loads(Path(output).read_text())
 
     def __clean(self):
         # clean parse result first
@@ -180,14 +187,12 @@ class CallGraph:
                 self.call_data.pop(file)
                 continue
             for contract in self.call_data[file].copy():
-                match_contract_flag = False
                 matched_contract = None
                 for contract_ in self.files[file]["subcontracts"]:
                     if contract_["name"] == contract:
-                        match_flag = True
                         matched_contract = contract_
                         break
-                if match_flag == False:
+                if matched_contract is None:
                     self.call_data[file].pop(contract)
                     continue
                 for function in self.call_data[file][contract].copy():

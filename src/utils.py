@@ -1,5 +1,8 @@
 from typing import List, Dict, Callable
-from antlr4helper.callgraph import CallGraph
+if __package__:
+    from .antlr4helper.callgraph import CallGraph
+else:
+    from antlr4helper.callgraph import CallGraph
 import os
 import logging
 import rich

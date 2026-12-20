@@ -2,23 +2,33 @@ import subprocess
 import time
 import multiprocessing
 from typing import List, Dict, Tuple
-from query_template import prompt_single_yes_no_question, prompt_multiple_choice_scenarios
-from chatgpt_api import Chat
-from utils import split_answer_section
-from antlr4helper import parseString
-from antlr4helper.callgraph import CallGraph
 import logging
 import os
-from utils import split_answer_section
 import traceback
 import json
 import re
 import rich
-import rich_utils
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+
+if __package__:
+    from . import rich_utils
+    from .antlr4helper import parseString
+    from .antlr4helper.callgraph import CallGraph
+    from .query_template import prompt_multiple_choice_scenarios, prompt_single_yes_no_question
+    from .utils import split_answer_section
+else:
+    import rich_utils
+    from antlr4helper import parseString
+    from antlr4helper.callgraph import CallGraph
+    from query_template import prompt_multiple_choice_scenarios, prompt_single_yes_no_question
+    from utils import split_answer_section
 logger = logging.getLogger(__name__)
 console = rich.get_console()
 
 def ask_with_timeout(prompt, gpt4=False, timeout=90):
+    from chatgpt_api import Chat
+
     # logger.info(">>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>")
     # logger.info(f"Sending message: \n{prompt}")
     # logger.info(">>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>")
@@ -62,9 +72,17 @@ def ask_for_function_to_focus_with_feature_words_v2(source_dir: str, feature_wor
 
     return cg, result
 
-def ask_whether_has_vul_with_scenario_v9(src_folder: str, rules: List[dict]) -> Tuple[Dict[str, str], CallGraph, Dict]:
-    cg = CallGraph(src_folder)
+class AmbiguousFunction(ValueError):
+    pass
+
+
+def ask_whether_has_vul_with_scenario_v9(
+    src_folder: str, rules: List[dict], *, eligible=None, callgraph_output="callgraph.json",
+    ask=None, on_error=None, on_event=None, workers=1,
+) -> Tuple[Dict[str, str], CallGraph, Dict]:
+    cg = CallGraph(src_folder, output=callgraph_output)
     file_func_question_map = {}
+    ambiguous = set()
     meta_data = {
         # 所有set都会转换成整数，即set中元素个数
         "files": 0, # 文件总数
@@ -97,6 +115,7 @@ def ask_whether_has_vul_with_scenario_v9(src_folder: str, rules: List[dict]) -> 
         for contract in cg.files[file]["subcontracts"]:
             meta_data["contracts"] += 1
             file_func_question_map[file][contract["name"]] = {}
+            overloads = Counter(func["name"] for func in contract["functions"])
             for func in contract["functions"]:
                 meta_data["functions"] += 1
                 file_func_question_map[file][contract["name"]
@@ -266,197 +285,267 @@ def ask_whether_has_vul_with_scenario_v9(src_folder: str, rules: List[dict]) -> 
                         file_func_question_map[file][contract["name"]][func["name"]]["data"].append(
                             rule)
                         meta_data["rules_types_for_step_1"].add(rule["name"])
-                        
+                        if eligible is not None and file in eligible and overloads[func["name"]] > 1:
+                            ambiguous.add((file, contract["name"], func["name"]))
+
+    if on_error is not None:
+        for unit in sorted(ambiguous):
+            on_error("candidate_selection", unit, AmbiguousFunction("ambiguous overloaded function"))
+    candidates = [
+        (file, contract, function, details)
+        for file, file_data in file_func_question_map.items()
+        if eligible is None or file in eligible
+        for contract, contract_data in file_data.items()
+        for function, details in contract_data.items()
+        if details and details["data"] and (file, contract, function) not in ambiguous
+    ]
+    if on_event is not None:
+        for file, file_data in file_func_question_map.items():
+            for contract, contract_data in file_data.items():
+                for function, details in contract_data.items():
+                    names = [rule["name"] for rule in details.get("data", ())]
+                    in_scope = eligible is None or file in eligible
+                    if not in_scope and not names:
+                        continue
+                    unit = (file, contract, function)
+                    detail = cg.get_function_detail(*unit) or {}
+                    on_event(
+                        "selection", unit, location={
+                            "file": file, "contract": contract, "function": function,
+                            "range": detail.get("loc"),
+                        },
+                        matched_rules=names,
+                        outcome=(
+                            "outside_scope" if not in_scope else
+                            "ambiguous_function" if unit in ambiguous else
+                            "selected" if names else "filtered"
+                        ),
+                    )
+    meta_data["candidate_functions"] = len(candidates)
     file_contract_function_res_map = {}
 
-    for file, file_data in file_func_question_map.items():
-        meta_data["files_after_filter"].add(file)
-        file_contract_function_res_map[file] = {}
-        for contract, contract_data in file_data.items():
-            meta_data["contracts_after_filter"].add(f"{file}!!!{contract}")
-            file_contract_function_res_map[file][contract] = {}
-            for func_, function_data in contract_data.items():
-                meta_data["functions_after_filter"].add(f"{file}!!!{contract}!!!{func_}")
-                if len(function_data) == 0 or len(function_data["data"]) == 0:
-                    continue
-                try:
-                    if func_ not in file_contract_function_res_map[file][contract]:
-                        file_contract_function_res_map[file][contract][func_] = {}
-                    # ask only function scenario
-                    has_property_rules = list(
-                        filter(lambda x: "property" in x, function_data["data"]))
+    def analyze(candidate):
+        stages = {name: set() for name, data in meta_data.items() if isinstance(data, set)}
+        result = assess_candidate(cg, candidate, stages, ask, on_error, on_event)
+        return result, stages
 
-                    # if not need ask for scenarios, just add static check
-                    for rule in filter(lambda x: "property" not in x, function_data["data"]):
-                        if "__ONLY_FUNCTION__" not in file_contract_function_res_map[file][contract][func_]:
-                            file_contract_function_res_map[file][contract][func_]["__ONLY_FUNCTION__"] = {
-                                "source": function_data["source"], "data": []}
-                        file_contract_function_res_map[file][contract][func_]["__ONLY_FUNCTION__"]["data"].append(
-                            rule)
+    def merge(results):
+        for (file, contract, function, _), (result, stages) in zip(candidates, results):
+            if result:
+                file_contract_function_res_map.setdefault(file, {}).setdefault(contract, {})[function] = result
+            for name, entries in stages.items():
+                meta_data[name].update(entries)
 
-                    # if needed, ask
-                    if len(has_property_rules) != 0:
-                        console.print(rich_utils.make_prompt_panel(function_data["source"], "\n".join(list(map(lambda x: x["property"][0], has_property_rules))), "Multiple Choice Scenarios"))
-                        prompt = prompt_multiple_choice_scenarios(
-                            list(map(lambda x: x["property"][0], has_property_rules)), function_data["source"])
-                        res = ask_with_timeout(prompt)
-                        answer = json.loads(res.split("}")[0]+"}")
-                        for key, value in answer.items():
-                            try:
-                                int_key = int(key)
-                                if int_key > len(has_property_rules):
-                                    continue
-                            except:
-                                logger.error("Wrong format: {}".format(key))
-                                continue
-                            if value.lower().startswith("yes"):
-                                meta_data["files_after_step_1"].add(file)
-                                meta_data["contracts_after_step_1"].add(f"{file}!!!{contract}")
-                                meta_data["functions_after_step_1"].add(f"{file}!!!{contract}!!!{func_}")
-                                meta_data["rules_types_for_step_2"].add(has_property_rules[int_key-1]["name"])
-                                prompt = prompt_single_yes_no_question(
-                                    has_property_rules[int_key-1]["property"][0]+" "+has_property_rules[int_key-1]["property"][1], function_data["source"])
-                                try:
-                                    console.print(rich_utils.make_prompt_panel(function_data["source"], has_property_rules[int_key-1]["property"][0]+" "+has_property_rules[int_key-1]["property"][1], "Single Choice Scenario"))
-                                    res = ask_with_timeout(prompt)
-                                    # process answer
-                                    if res.lower().startswith("yes"):
-                                        meta_data["files_after_step_2"].add(file)
-                                        meta_data["contracts_after_step_2"].add(f"{file}!!!{contract}")
-                                        meta_data["functions_after_step_2"].add(f"{file}!!!{contract}!!!{func_}")
-                                        if "__ONLY_FUNCTION__" not in file_contract_function_res_map[file][contract][func_]:
-                                            file_contract_function_res_map[file][contract][func_]["__ONLY_FUNCTION__"] = {
-                                                "source": function_data["source"], "data": []}
-                                        file_contract_function_res_map[file][contract][func_]["__ONLY_FUNCTION__"]["data"].append(
-                                            function_data["data"][int_key-1])
-                                except TimeoutError:
-                                    logger.error(
-                                        "Timeout when asking function {}".format(func_))
-                                    logger.error(traceback.format_exc())
-                                except:
-                                    logger.error(
-                                        "Error when parsing function: {}".format(func_))
-                                    logger.error(traceback.format_exc())
-                except TimeoutError:
-                    logger.error(
-                        "Timeout when asking function {}".format(func_))
-                    logger.error(traceback.format_exc())
-                except:
-                    logger.error(
-                        "Error when parsing function: {}".format(func_))
-                    logger.error(traceback.format_exc())
-
-                rules_for_caller = list(filter(lambda x: ("function_public" not in x or x["function_public"] == False) and (
-                    "property" in x) and ("only_this_function" not in x or x["only_this_function"] == False), function_data["data"]))
-                # find callers
-                callers = cg.get_callers(func_)
-
-                functions_ = set()
-                for caller in callers:
-                    with open(caller[0]) as f:
-                        detail = cg.get_function_detail(*caller)
-                        if detail is None:
-                            continue
-                        source = f.read().splitlines()
-                        
-                        functions_.add(caller)
-
-                caller_code = {}
-
-                for function_file_pair in functions_:
-                    with open(function_file_pair[0]) as f:
-                        source = f.read().splitlines()
-                        detail = cg.get_function_detail(*function_file_pair)
-                        if detail is None:
-                            continue
-                        caller_sig = function_file_pair[0]+"!!!"+function_file_pair[1]+"!!!"+function_file_pair[2]
-                        caller_code[caller_sig] = ("\n".join(source[int(detail['loc']['start'].split(
-                            ":")[0])-1:int(detail['loc']['end'].split(":")[0])]))
-
-                for caller_key in caller_code:
-                    meta_data["files_after_filter"].add(caller_key.split("!!!")[0])
-                    meta_data["contracts_after_filter"].add(f"{caller_key.split('!!!')[0]}!!!{caller_key.split('!!!')[1]}")
-                    meta_data["functions_after_filter"].add(caller_key)
-                    caller_c = caller_code[caller_key]
-                    for rule in filter(lambda x: "property" not in x and ("function_public" not in x or x["function_public"] == False), function_data["data"]):
-                        if caller_key not in file_contract_function_res_map[file][contract][func_]:
-                            file_contract_function_res_map[file][contract][func_][caller_key] = {
-                                "source": caller_c+"\n"+function_data["source"], "data": []}
-                        file_contract_function_res_map[file][contract][func_][caller_key]["data"].append(
-                            rule)
-                    if len(rules_for_caller) != 0:
-                        prompt = prompt_multiple_choice_scenarios(
-                            list(map(lambda x: x["property"][0], rules_for_caller)), caller_c+"\n"+function_data["source"])
-                        try:
-                            console.print(rich_utils.make_prompt_panel(caller_c+"\n"+function_data["source"], "\n".join(list(map(lambda x: x["property"][0], rules_for_caller))), "Multiple Choice Scenarios"))
-                            res = ask_with_timeout(prompt)
-                            answer = json.loads(res.split("}")[0]+"}")
-                        except TimeoutError:
-                            logger.error(
-                                "Timeout when asking function {}".format(func_))
-                            logger.error(traceback.format_exc())
-                            continue
-                        except:
-                            logger.error(
-                                "Error when parsing answer: {}".format(func_))
-                            logger.error(traceback.format_exc())
-                            continue
-                        if contract not in file_contract_function_res_map[file]:
-                            file_contract_function_res_map[file][contract] = {}
-                        if func_ not in file_contract_function_res_map[file][contract]:
-                            file_contract_function_res_map[file][contract][func_] = {}
-                        for key, value in answer.items():
-                            try:
-                                int_key = int(key)
-                                if int_key > len(rules_for_caller):
-                                    continue
-                            except:
-                                logger.error("Wrong format: {}".format(key))
-                                continue
-                            if value.lower().startswith("yes"):
-                                meta_data["files_after_step_1"].add(file)
-                                meta_data["contracts_after_step_1"].add(f"{file}!!!{contract}")
-                                meta_data["functions_after_step_1"].add(f"{file}!!!{contract}!!!{func_}")
-                                meta_data["files_after_step_1"].add(caller_key.split("!!!")[0])
-                                meta_data["contracts_after_step_1"].add(f"{caller_key.split('!!!')[0]}!!!{caller_key.split('!!!')[1]}")
-                                meta_data["functions_after_step_1"].add(caller_key)
-                                meta_data["rules_types_for_step_2"].add(rules_for_caller[int_key-1]["name"])
-                                prompt = prompt_single_yes_no_question(
-                                    rules_for_caller[int_key-1]["property"][0]+" "+rules_for_caller[int_key-1]["property"][1], caller_c+"\n"+function_data["source"])
-                                try:
-                                    console.print(rich_utils.make_prompt_panel(caller_c+"\n"+function_data["source"], rules_for_caller[int_key-1]["property"][0]+" "+rules_for_caller[int_key-1]["property"][1], "Single Choice Scenario"))
-                                    res = ask_with_timeout(prompt)
-                                    # process answer
-                                    if res.lower().startswith("yes"):
-                                        meta_data["files_after_step_2"].add(file)
-                                        meta_data["contracts_after_step_2"].add(f"{file}!!!{contract}")
-                                        meta_data["functions_after_step_2"].add(f"{file}!!!{contract}!!!{func_}")
-                                        meta_data["files_after_step_2"].add(caller_key.split("!!!")[0])
-                                        meta_data["contracts_after_step_2"].add(f"{caller_key.split('!!!')[0]}!!!{caller_key.split('!!!')[1]}")
-                                        meta_data["functions_after_step_2"].add(caller_key)
-                                        if caller_key not in file_contract_function_res_map[file][contract][func_]:
-                                            file_contract_function_res_map[file][contract][func_][caller_key] = {
-                                                "source": caller_c+"\n"+function_data["source"], "data": []}
-                                        file_contract_function_res_map[file][contract][func_][caller_key]["data"].append(
-                                            rules_for_caller[int_key-1])
-                                except TimeoutError:
-                                    logger.error(
-                                        "Timeout when asking function {}".format(func_))
-                                    logger.error(traceback.format_exc())
-                                except:
-                                    logger.error(
-                                        "Error when parsing answer: {}".format(func_))
-                                    logger.error(traceback.format_exc())
-
-                # clean json
-                if func_ in file_contract_function_res_map[file][contract] and len(file_contract_function_res_map[file][contract][func_]) == 0:
-                    file_contract_function_res_map[file][contract].pop(func_)
-            if contract in file_contract_function_res_map[file] and len(file_contract_function_res_map[file][contract]) == 0:
-                file_contract_function_res_map[file].pop(contract)
-        # clean json
-        if file in file_contract_function_res_map and len(file_contract_function_res_map[file]) == 0:
-            file_contract_function_res_map.pop(file)
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            merge(pool.map(analyze, candidates))
+    else:
+        merge(map(analyze, candidates))
     return file_contract_function_res_map, cg, meta_data
+
+
+def scenario_answers(response, count, strict):
+    answer = json.loads(response.split("}")[0] + "}")
+    if strict:
+        if set(answer) != {str(index) for index in range(1, count + 1)}:
+            raise ValueError("incomplete scenario answer")
+        for value in answer.values():
+            property_answer(value, True)
+    return answer
+
+
+def property_answer(response, strict):
+    value = response.lower()
+    if strict and not value.startswith(("yes", "no")):
+        raise ValueError("invalid property answer")
+    return value.startswith("yes")
+
+
+def assess_candidate(cg, candidate, meta_data, ask, on_error, on_event=None):
+    file, contract, func_, function_data = candidate
+    unit = (file, contract, func_)
+    stage = "scenario"
+    request_unit = unit
+
+    query_id = 0
+    details = {}
+
+    def query(prompt, name, caller=None, **metadata):
+        nonlocal stage, request_unit, query_id, details
+        stage = name
+        request_unit = (*unit, *caller.split("!!!")) if caller else unit
+        query_id += 1
+        details = dict(query_id=query_id, **metadata)
+        if ask is None:
+            return ask_with_timeout(prompt)
+        if on_event is None:
+            return ask(prompt, stage, request_unit)
+        return ask(prompt, stage, request_unit, **details)
+
+    def decision(**values):
+        if on_event is not None:
+            on_event(stage, request_unit, **details, **values)
+
+    def failed(exc):
+        if on_error is not None:
+            on_error(stage, request_unit, exc)
+            decision(outcome="failed")
+        else:
+            logger.error(traceback.format_exc())
+
+    meta_data["files_after_filter"].add(file)
+    meta_data["contracts_after_filter"].add(f"{file}!!!{contract}")
+    meta_data["functions_after_filter"].add(f"{file}!!!{contract}!!!{func_}")
+    results = {}
+    try:
+        # ask only function scenario
+        has_property_rules = list(
+            filter(lambda x: "property" in x, function_data["data"]))
+
+        # if not need ask for scenarios, just add static check
+        for rule in filter(lambda x: "property" not in x, function_data["data"]):
+            if "__ONLY_FUNCTION__" not in results:
+                results["__ONLY_FUNCTION__"] = {
+                    "source": function_data["source"], "data": []}
+            results["__ONLY_FUNCTION__"]["data"].append(
+                rule)
+
+        # if needed, ask
+        if len(has_property_rules) != 0:
+            if ask is None:
+                console.print(rich_utils.make_prompt_panel(function_data["source"], "\n".join(list(map(lambda x: x["property"][0], has_property_rules))), "Multiple Choice Scenarios"))
+            prompt = prompt_multiple_choice_scenarios(
+                list(map(lambda x: x["property"][0], has_property_rules)), function_data["source"])
+            res = query(prompt, "scenario", questions={str(i): r["name"] for i, r in enumerate(has_property_rules, 1)})
+            answer = scenario_answers(res, len(has_property_rules), ask is not None)
+            if on_event is not None:
+                decision(parsed={key: property_answer(value, True) for key, value in answer.items()})
+            for key, value in answer.items():
+                try:
+                    int_key = int(key)
+                    if int_key > len(has_property_rules):
+                        continue
+                except:
+                    logger.error("Wrong format: {}".format(key))
+                    continue
+                if value.lower().startswith("yes"):
+                    meta_data["files_after_step_1"].add(file)
+                    meta_data["contracts_after_step_1"].add(f"{file}!!!{contract}")
+                    meta_data["functions_after_step_1"].add(f"{file}!!!{contract}!!!{func_}")
+                    meta_data["rules_types_for_step_2"].add(has_property_rules[int_key-1]["name"])
+                    prompt = prompt_single_yes_no_question(
+                        has_property_rules[int_key-1]["property"][0]+" "+has_property_rules[int_key-1]["property"][1], function_data["source"])
+                    try:
+                        if ask is None:
+                            console.print(rich_utils.make_prompt_panel(function_data["source"], has_property_rules[int_key-1]["property"][0]+" "+has_property_rules[int_key-1]["property"][1], "Single Choice Scenario"))
+                        res = query(prompt, "property", rule_id=has_property_rules[int_key-1]["name"])
+                        matches = property_answer(res, ask is not None)
+                        decision(parsed=matches, outcome="advance_to_confirmation" if matches else "rejected")
+                        if matches:
+                            meta_data["files_after_step_2"].add(file)
+                            meta_data["contracts_after_step_2"].add(f"{file}!!!{contract}")
+                            meta_data["functions_after_step_2"].add(f"{file}!!!{contract}!!!{func_}")
+                            if "__ONLY_FUNCTION__" not in results:
+                                results["__ONLY_FUNCTION__"] = {
+                                    "source": function_data["source"], "data": []}
+                            results["__ONLY_FUNCTION__"]["data"].append(
+                                function_data["data"][int_key-1])
+                    except Exception as exc:
+                        failed(exc)
+    except Exception as exc:
+        failed(exc)
+
+    rules_for_caller = list(filter(lambda x: ("function_public" not in x or x["function_public"] == False) and (
+        "property" in x) and ("only_this_function" not in x or x["only_this_function"] == False), function_data["data"]))
+    # find callers
+    callers = cg.get_callers(func_)
+
+    functions_ = set()
+    for caller in callers:
+        with open(caller[0]) as f:
+            detail = cg.get_function_detail(*caller)
+            if detail is None:
+                continue
+            source = f.read().splitlines()
+
+            functions_.add(caller)
+
+    caller_code = {}
+
+    for function_file_pair in sorted(functions_):
+        with open(function_file_pair[0]) as f:
+            source = f.read().splitlines()
+            detail = cg.get_function_detail(*function_file_pair)
+            if detail is None:
+                continue
+            caller_sig = function_file_pair[0]+"!!!"+function_file_pair[1]+"!!!"+function_file_pair[2]
+            caller_code[caller_sig] = ("\n".join(source[int(detail['loc']['start'].split(
+                ":")[0])-1:int(detail['loc']['end'].split(":")[0])]))
+
+    for caller_key in caller_code:
+        meta_data["files_after_filter"].add(caller_key.split("!!!")[0])
+        meta_data["contracts_after_filter"].add(f"{caller_key.split('!!!')[0]}!!!{caller_key.split('!!!')[1]}")
+        meta_data["functions_after_filter"].add(caller_key)
+        caller_c = caller_code[caller_key]
+        for rule in filter(lambda x: "property" not in x and ("function_public" not in x or x["function_public"] == False), function_data["data"]):
+            if caller_key not in results:
+                results[caller_key] = {
+                    "source": caller_c+"\n"+function_data["source"], "data": []}
+            results[caller_key]["data"].append(
+                rule)
+        if len(rules_for_caller) != 0:
+            prompt = prompt_multiple_choice_scenarios(
+                list(map(lambda x: x["property"][0], rules_for_caller)), caller_c+"\n"+function_data["source"])
+            try:
+                if ask is None:
+                    console.print(rich_utils.make_prompt_panel(caller_c+"\n"+function_data["source"], "\n".join(list(map(lambda x: x["property"][0], rules_for_caller))), "Multiple Choice Scenarios"))
+                res = query(prompt, "scenario", caller_key, questions={str(i): r["name"] for i, r in enumerate(rules_for_caller, 1)})
+                answer = scenario_answers(res, len(rules_for_caller), ask is not None)
+                if on_event is not None:
+                    decision(parsed={key: property_answer(value, True) for key, value in answer.items()})
+            except Exception as exc:
+                failed(exc)
+                continue
+            for key, value in answer.items():
+                try:
+                    int_key = int(key)
+                    if int_key > len(rules_for_caller):
+                        continue
+                except:
+                    logger.error("Wrong format: {}".format(key))
+                    continue
+                if value.lower().startswith("yes"):
+                    meta_data["files_after_step_1"].add(file)
+                    meta_data["contracts_after_step_1"].add(f"{file}!!!{contract}")
+                    meta_data["functions_after_step_1"].add(f"{file}!!!{contract}!!!{func_}")
+                    meta_data["files_after_step_1"].add(caller_key.split("!!!")[0])
+                    meta_data["contracts_after_step_1"].add(f"{caller_key.split('!!!')[0]}!!!{caller_key.split('!!!')[1]}")
+                    meta_data["functions_after_step_1"].add(caller_key)
+                    meta_data["rules_types_for_step_2"].add(rules_for_caller[int_key-1]["name"])
+                    prompt = prompt_single_yes_no_question(
+                        rules_for_caller[int_key-1]["property"][0]+" "+rules_for_caller[int_key-1]["property"][1], caller_c+"\n"+function_data["source"])
+                    try:
+                        if ask is None:
+                            console.print(rich_utils.make_prompt_panel(caller_c+"\n"+function_data["source"], rules_for_caller[int_key-1]["property"][0]+" "+rules_for_caller[int_key-1]["property"][1], "Single Choice Scenario"))
+                        res = query(prompt, "property", caller_key, rule_id=rules_for_caller[int_key-1]["name"])
+                        matches = property_answer(res, ask is not None)
+                        decision(parsed=matches, outcome="advance_to_confirmation" if matches else "rejected")
+                        if matches:
+                            meta_data["files_after_step_2"].add(file)
+                            meta_data["contracts_after_step_2"].add(f"{file}!!!{contract}")
+                            meta_data["functions_after_step_2"].add(f"{file}!!!{contract}!!!{func_}")
+                            meta_data["files_after_step_2"].add(caller_key.split("!!!")[0])
+                            meta_data["contracts_after_step_2"].add(f"{caller_key.split('!!!')[0]}!!!{caller_key.split('!!!')[1]}")
+                            meta_data["functions_after_step_2"].add(caller_key)
+                            if caller_key not in results:
+                                results[caller_key] = {
+                                    "source": caller_c+"\n"+function_data["source"], "data": []}
+                            results[caller_key]["data"].append(
+                                rules_for_caller[int_key-1])
+                    except Exception as exc:
+                        failed(exc)
+
+    return results
 
 
 
@@ -473,12 +562,13 @@ def static_analysis(sink, source, file, function):
     return False
 
 
-def ask_for_static_multistep(prompts, source, answer_keys):
+def ask_for_static_multistep(prompts, source, answer_keys, *, ask=ask_with_timeout):
     answer = {}
     for key, prompt in zip(answer_keys, prompts):
         try:
-            console.print(rich_utils.make_prompt_panel(source, prompt, "Current Step"))
-            res = ask_with_timeout(prompt+"\n"+source)
+            if ask is ask_with_timeout:
+                console.print(rich_utils.make_prompt_panel(source, prompt, "Current Step"))
+            res = ask(prompt+"\n"+source)
             # process answer, only keep inline code block
             splited_res = res.split("`")
             code_segs = []
@@ -495,9 +585,13 @@ def ask_for_static_multistep(prompts, source, answer_keys):
                             code_segs.append(line[2:].strip())
                     code_segs = list(filter(lambda x: len(x) > 5, code_segs))
                 except TimeoutError:
+                    if ask is not ask_with_timeout:
+                        raise
                     logger.error("Timeout when asking function {}".format(source))
                     logger.error(traceback.format_exc())
                 except:
+                    if ask is not ask_with_timeout:
+                        raise
                     logger.error("Error when parsing answer: {}".format(source))
                     logger.error(traceback.format_exc())
 
@@ -506,22 +600,26 @@ def ask_for_static_multistep(prompts, source, answer_keys):
                 if len(code_segs) == 0:
                     return {x: [] for x in answer_keys}
         except TimeoutError:
+            if ask is not ask_with_timeout:
+                raise
             logger.error("Timeout when asking function {}".format(source))
             logger.error(traceback.format_exc())
         except:
+            if ask is not ask_with_timeout:
+                raise
             logger.error("Error when parsing answer: {}".format(source))
             logger.error(traceback.format_exc())
     return answer
 
 
-def ask_for_static(prompts, source, answer_keys):
-    res = ask_with_timeout(prompts+"\n"+source)
+def ask_for_static(prompts, source, answer_keys, *, ask=ask_with_timeout):
+    res = ask(prompts+"\n"+source)
     # process answer
     answer = split_answer_section(answer_keys, res)
     return answer
 
-def ask_for_static_json(prompts, source, answer_keys):
-    res = ask_with_timeout(prompts+"\n"+source)
+def ask_for_static_json(prompts, source, answer_keys, *, ask=ask_with_timeout):
+    res = ask(prompts+"\n"+source)
     # process answer
     answer = {}
     data = json.loads(res[:res.rindex("}")+1])
@@ -538,8 +636,8 @@ def ask_for_static_json(prompts, source, answer_keys):
             answer[key] = None
     return answer, data
 
-def ask_for_static_json_single(prompts, source, answer_key):
-    res = ask_with_timeout(prompts+"\n"+source)
+def ask_for_static_json_single(prompts, source, answer_key, *, ask=ask_with_timeout):
+    res = ask(prompts+"\n"+source)
     data = json.loads(res[:res.rindex("}")+1])
     return {answer_key: list(data.values())[0]}
 

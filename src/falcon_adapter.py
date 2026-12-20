@@ -132,7 +132,7 @@ def first_deposit_check(current_pool_var: str, deposit_amount: str, total_share:
                         if isinstance(ir, Assignment):
                             try:
                                 in_file = fn.contract.source_mapping.filename.absolute
-                                in_file_str = open(in_file, "rb").read()
+                                in_file_str = falcon.source_code[in_file].encode("utf-8")
                                 start=node.source_mapping.start
                                 stop=start+node.source_mapping.length
                                 text = in_file_str[start:stop].decode("utf-8")
@@ -148,7 +148,7 @@ def first_deposit_check(current_pool_var: str, deposit_amount: str, total_share:
                         elif isinstance(ir, HighLevelCall):
                             try:
                                 in_file = fn.contract.source_mapping.filename.absolute
-                                in_file_str = open(in_file, "rb").read()
+                                in_file_str = falcon.source_code[in_file].encode("utf-8")
                                 start=node.source_mapping.start
                                 stop=start+node.source_mapping.length
                                 text = in_file_str[start:stop].decode("utf-8")
@@ -163,7 +163,7 @@ def first_deposit_check(current_pool_var: str, deposit_amount: str, total_share:
                         elif isinstance(ir, InternalCall):
                             try:
                                 in_file = fn.contract.source_mapping.filename.absolute
-                                in_file_str = open(in_file, "rb").read()
+                                in_file_str = falcon.source_code[in_file].encode("utf-8")
                                 start=node.source_mapping.start
                                 stop=start+node.source_mapping.length
                                 text = in_file_str[start:stop].decode("utf-8")

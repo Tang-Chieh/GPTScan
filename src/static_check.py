@@ -1,11 +1,14 @@
 import logging
 logger = logging.getLogger(__name__)
-import falcon_adapter
 from falcon import Falcon
 from typing import List
 import re
 import rich
-import rich_utils
+if __package__:
+    from . import falcon_adapter, rich_utils
+else:
+    import falcon_adapter
+    import rich_utils
 
 console = rich.get_console()
 
@@ -90,7 +93,7 @@ def __emit_at_end(function:str, text:str):
 def __in_code(pattern:str, text:str):
     return pattern.lower() in text.lower()
 
-def run_static_check(checker:str, args, function_name:str, falcon:Falcon, text:str) -> bool:
+def run_static_check(checker:str, args, function_name:str, falcon:Falcon, text:str, *, emit_table=True) -> bool:
     # if there is a vulnerability, return true
     match checker:
         case "find_data_dependency":
@@ -101,7 +104,8 @@ def run_static_check(checker:str, args, function_name:str, falcon:Falcon, text:s
             if args[1] == args[0]:
                 return True
 
-            console.print(rich_utils.make_args_table(args, "find_data_dependency"))
+            if emit_table:
+                console.print(rich_utils.make_args_table(args, "find_data_dependency"))
 
             lines = text.splitlines()
             for line in lines:
@@ -130,7 +134,8 @@ def run_static_check(checker:str, args, function_name:str, falcon:Falcon, text:s
             if varC == "" or varC == "N/A":
                 return False
             
-            console.print(rich_utils.make_args_table(args, "first_deposit_check"))
+            if emit_table:
+                console.print(rich_utils.make_args_table(args, "first_deposit_check"))
 
             # check if (VariableB == 0) or in the else branch via __has_larger_check(varB, "0", text)) but need if
             checkB = __has_eq_check(varB, "0", text)
@@ -170,17 +175,20 @@ def run_static_check(checker:str, args, function_name:str, falcon:Falcon, text:s
         case "has_eq_check":
             if args[0] == args[1]:
                 return False
-            console.print(rich_utils.make_args_table(args, "has_eq_check"))
+            if emit_table:
+                console.print(rich_utils.make_args_table(args, "has_eq_check"))
             checkA = (__has_eq_check(args[0], args[1], text) or __has_noneq_check(args[0], args[1], text))
             return not checkA
 
         case "order_first_b":
-            console.print(rich_utils.make_args_table(args, "order_first_b"))
+            if emit_table:
+                console.print(rich_utils.make_args_table(args, "order_first_b"))
             check = __order_first_b(args[0], args[1], text)
             return check
     
         case "call_arg_check":
-            console.print(rich_utils.make_args_table(args, "call_arg_check"))
+            if emit_table:
+                console.print(rich_utils.make_args_table(args, "call_arg_check"))
             if falcon is None:
                 logger.warning("Falcon is not initialized, skipping call arg check")
                 return False
@@ -198,7 +206,8 @@ def run_static_check(checker:str, args, function_name:str, falcon:Falcon, text:s
         
         case "check_require":
             codes = args[0]
-            console.print(rich_utils.make_args_table(args, "check_require"))
+            if emit_table:
+                console.print(rich_utils.make_args_table(args, "check_require"))
             for code in codes:
                 if "require" in code or "if " in code or "if(" in code or "assert" in code:
                     return True
