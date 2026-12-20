@@ -1,3 +1,5 @@
+from hashlib import sha256
+from pathlib import Path
 from typing import List, Dict, Callable
 if __package__:
     from .antlr4helper.callgraph import CallGraph
@@ -80,7 +82,27 @@ def clean_the_origin_output(origin_output:Dict) -> Dict:
     return origin_output
 
 
-def convert_output(origin_output:Dict, scan_rules:List[Dict], cg:CallGraph, base_dir:str) -> Dict:
+def _make_report_locations_portable(results: List[Dict], base_dir: str) -> None:
+    """Bind existing report locations to the source files used to assemble them."""
+    root = Path(base_dir).resolve()
+    if root.is_file():
+        root = root.parent
+    hashes = {}
+    for result in results:
+        for location in result["affectedFiles"]:
+            source = Path(location["filePath"]).resolve(strict=True)
+            if not source.is_relative_to(root) or source.suffix != ".sol":
+                raise ValueError("Report location must refer to a Solidity file under the source root")
+            if source not in hashes:
+                hashes[source] = sha256(source.read_bytes()).hexdigest()
+            location["filePath"] = source.relative_to(root).as_posix()
+            location["source_sha256"] = hashes[source]
+
+
+def convert_output(
+    origin_output: Dict, scan_rules: List[Dict], cg: CallGraph, base_dir: str,
+    *, include_report_locations: bool = False, emit_table: bool = True,
+) -> Dict:
     res = {
         "version": "1.1.0",
         "success": True, 
@@ -105,6 +127,7 @@ def convert_output(origin_output:Dict, scan_rules:List[Dict], cg:CallGraph, base
                             start_line = int(detail['loc']['start'].split(":")[0])
                             end_line = int(detail['loc']['end'].split(":")[0])
                             rel_path = os.path.abspath(filename)
+                            identities = [(contract, functionA)]
 
                             for rule in scan_rules:
                                 if vul_type == rule["name"]:
@@ -134,11 +157,10 @@ def convert_output(origin_output:Dict, scan_rules:List[Dict], cg:CallGraph, base
                                         }
                                     ]
                                 }
-
-                                res["results"].append(result)
                             else:
                                 try:
-                                    detail_b = cg.get_function_detail(*(functionB_sig.split("!!!")))
+                                    caller_file, caller_contract, caller_function = functionB_sig.split("!!!")
+                                    detail_b = cg.get_function_detail(caller_file, caller_contract, caller_function)
                                     start_line_b = int(detail_b['loc']['start'].split(":")[0])
                                     end_line_b = int(detail_b['loc']['end'].split(":")[0])
                                     if detail_b == detail:
@@ -163,7 +185,7 @@ def convert_output(origin_output:Dict, scan_rules:List[Dict], cg:CallGraph, base
                                                 "highlights": []
                                             },
                                             {
-                                                "filePath": functionB_sig.split("!!!")[0],
+                                                "filePath": caller_file,
                                                 "range": {
                                                     "start": {
                                                     "line": start_line_b
@@ -176,6 +198,7 @@ def convert_output(origin_output:Dict, scan_rules:List[Dict], cg:CallGraph, base
                                             }
                                         ]
                                     }
+                                    identities.append((caller_contract, caller_function))
                                 except:
                                     logger.warning("Cannot find functionB or same function")
                                     result = {
@@ -200,7 +223,12 @@ def convert_output(origin_output:Dict, scan_rules:List[Dict], cg:CallGraph, base
                                         ]
                                     }
 
-                                res["results"].append(result)
+                            if include_report_locations:
+                                for file_entry, (contract_name, function_name) in zip(
+                                    result["affectedFiles"], identities
+                                ):
+                                    file_entry.update(contract=contract_name, function=function_name)
+                            res["results"].append(result)
     
 
     # remove redundant result
@@ -216,11 +244,14 @@ def convert_output(origin_output:Dict, scan_rules:List[Dict], cg:CallGraph, base
             res["results"].append(result)
     
     # printing output:
-    table = Table("Type", "Description", "Affected Files",title="Scan Results", show_lines=True)
-    for result in res["results"]:
-        afftected_table = Table("File Path", "Line Range", "Code")
-        for affectedFile in result["affectedFiles"]:
-            afftected_table.add_row(affectedFile["filePath"], f"{affectedFile['range']['start']['line']} - {affectedFile['range']['end']['line']}", "\n".join(open(affectedFile["filePath"]).readlines()[affectedFile['range']['start']['line']-1:affectedFile['range']['end']['line']]))
-        table.add_row(result["title"].split(":")[1].strip(), result["description"], afftected_table)
-    console.print(table)
+    if emit_table:
+        table = Table("Type", "Description", "Affected Files",title="Scan Results", show_lines=True)
+        for result in res["results"]:
+            afftected_table = Table("File Path", "Line Range", "Code")
+            for affectedFile in result["affectedFiles"]:
+                afftected_table.add_row(affectedFile["filePath"], f"{affectedFile['range']['start']['line']} - {affectedFile['range']['end']['line']}", "\n".join(open(affectedFile["filePath"]).readlines()[affectedFile['range']['start']['line']-1:affectedFile['range']['end']['line']]))
+            table.add_row(result["title"].split(":")[1].strip(), result["description"], afftected_table)
+        console.print(table)
+    if include_report_locations:
+        _make_report_locations_portable(res["results"], base_dir)
     return res

@@ -25,6 +25,7 @@ activate:
 output:
   title: "MWE-205: Front Running"
   description: Users are required to transfer assets in advance and minting token/liquidity/earning thus could be frontrun.
+  impact: "Assets transferred by a user could be credited to another account, leaving the depositor without the expected claim."
   recommendation: Put asset transfering and token minting in the same function to keep atomicity.
 static:
   format: not_need

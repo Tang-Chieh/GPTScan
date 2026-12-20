@@ -14,6 +14,7 @@ activate:
 output:
   title: "MWE-201: Insecure Vote Calculation"
   description: Calculating vote amount can be manipulated to cause flashloan attacks.
+  impact: "Temporary voting power could change a governance outcome without lasting economic exposure."
   recommendation: In vote calculation, add a check for tokens that may come from a flash loan.
 static:
   format: json
